@@ -9,15 +9,16 @@ import java.util.Map;
 
 /**
  * Walks the region in lanes five blocks wide. For every row: step one block past it, turn around,
- * plant the middle block, two to the left and two to the right, then move on to the next row.
+ * plant the middle block plus two on each side in one sweep, then move on to the next row.
  */
 public final class Planter {
 	public enum State { RUNNING, DONE, OUT_OF_BAMBOO, STUCK }
 
 	private static final int LANE_WIDTH = 5;
-	/** Ticks between turning the head and placing, so the server has seen the new rotation. */
-	private static final int AIM_TICKS = 2;
-	private static final int MAX_TRIES = 5;
+	private static final int MAX_TRIES = 6;
+	private static final int RETRY_TICKS = 5;
+	/** How long after placing to check that the bamboo is really there. */
+	private static final int VERIFY_TICKS = 30;
 	private static final int MAX_PASSES = 5;
 	private static final int STUCK_TICKS = 40;
 	private static final int MAX_REROUTES = 3;
@@ -38,6 +39,10 @@ public final class Planter {
 	private final Region region;
 	private final Body body;
 	private final boolean alongX;
+	/** Placed a moment ago, waiting to be checked. */
+	private record Placed(Cell cell, int row, long tick) { }
+
+	private final Deque<Placed> placed = new ArrayDeque<>();
 	private final Map<Long, Integer> tries = new HashMap<>();
 
 	private List<Row> rows;
@@ -46,8 +51,8 @@ public final class Planter {
 	private State state = State.RUNNING;
 
 	private boolean planting;
-	private Cell aimed;
 	private int timer;
+	private long ticks;
 
 	/** Corner points still to visit, as {x, z}; null when a route has to be worked out. */
 	private Deque<int[]> route;
@@ -67,10 +72,22 @@ public final class Planter {
 		return state;
 	}
 
+	/** Carries on from the row where it stopped. */
+	public void resume() {
+		state = State.RUNNING;
+		planting = false;
+		timer = 0;
+		failedRows = 0;
+		tries.clear();
+		resetWalk();
+	}
+
 	public void tick() {
 		if (state != State.RUNNING) {
 			return;
 		}
+
+		ticks++;
 
 		if (timer > 0) {
 			timer--;
@@ -93,6 +110,7 @@ public final class Planter {
 
 			if (todo.isEmpty() && !unknown) {
 				nextRow();
+				goBackForMissed();
 				continue;
 			}
 
@@ -117,7 +135,6 @@ public final class Planter {
 
 		if (planting && distance > DRIFTED) {
 			planting = false;
-			aimed = null;
 		}
 
 		if (!planting) {
@@ -132,7 +149,7 @@ public final class Planter {
 			planting = true;
 			// Turn round towards the row straight away.
 			if (!todo.isEmpty()) {
-				aim(todo.getFirst());
+				body.lookAtTop(todo.getFirst());
 			}
 			return;
 		}
@@ -143,13 +160,14 @@ public final class Planter {
 
 		Cell cell = todo.getFirst();
 
-		if (!cell.equals(aimed)) {
-			aim(cell);
+		if (!body.canReach(cell)) {
+			giveUp(cell);
 			return;
 		}
 
-		if (!body.canReach(cell)) {
-			giveUp(cell);
+		body.lookAtTop(cell);
+
+		if (!body.isLookingAtTop(cell)) {
 			return;
 		}
 
@@ -159,15 +177,13 @@ public final class Planter {
 			case READY -> {
 				tries.merge(key(cell), 1, Integer::sum);
 				body.place(cell);
-				aimed = null;
+				placed.add(new Placed(cell, index, ticks));
+
+				if (body.scan(cell.x(), cell.z()).status() == Cell.Status.PENDING) {
+					timer = RETRY_TICKS; // nothing happened: don't use up all tries at once
+				}
 			}
 		}
-	}
-
-	private void aim(Cell cell) {
-		body.lookAtTop(cell);
-		aimed = cell;
-		timer = AIM_TICKS;
 	}
 
 	private void walk(List<Cell> todo, int targetA, int targetB) {
@@ -198,7 +214,10 @@ public final class Planter {
 		}
 
 		if (ticksWithoutProgress <= STUCK_TICKS && !body.dangerTowards(point[0] + 0.5, point[1] + 0.5)) {
-			body.walkTowards(point[0] + 0.5, point[1] + 0.5);
+			if (!body.walkTowards(point[0] + 0.5, point[1] + 0.5)) {
+				ticksWithoutProgress = 0; // turning on the spot is not being stuck
+			}
+
 			return;
 		}
 
@@ -229,8 +248,24 @@ public final class Planter {
 	private void nextRow() {
 		index++;
 		planting = false;
-		aimed = null;
 		resetWalk();
+	}
+
+	/** Bamboo that vanished again was refused by the server: return to the earliest such row. */
+	private void goBackForMissed() {
+		int missedRow = index;
+
+		while (!placed.isEmpty() && ticks - placed.getFirst().tick >= VERIFY_TICKS) {
+			Placed check = placed.removeFirst();
+			Cell now = body.scan(check.cell.x(), check.cell.z());
+
+			if (now.status() == Cell.Status.PENDING && !gaveUp(now)) {
+				missedRow = Math.min(missedRow, check.row);
+			}
+		}
+
+		// Finished rows in between are skipped, so it walks straight back here afterwards.
+		index = missedRow;
 	}
 
 	private void finishPass() {
@@ -258,6 +293,7 @@ public final class Planter {
 
 		pass++;
 		index = 0;
+		placed.clear();
 		rows = planRows();
 	}
 
@@ -297,22 +333,18 @@ public final class Planter {
 		return result;
 	}
 
-	/** Middle, left, left, right, right - as seen by the player after turning round. */
-	private List<Integer> plantingOrder(Row row) {
-		int facing = -row.dir;
-		int left = alongX ? -facing : facing;
-		int center = row.centerB();
+	/**
+	 * From one end of the row to the other, so that turning round, planting and turning back is one
+	 * continuous movement. The side alternates so the player does not keep spinning the same way.
+	 */
+	private static List<Integer> plantingOrder(Row row) {
 		List<Integer> order = new ArrayList<>();
 
-		for (int offset : new int[] {0, left, 2 * left, -left, -2 * left}) {
-			int b = center + offset;
-
-			if (b >= row.minB && b <= row.maxB) {
-				order.add(b);
-			}
+		for (int b = row.minB; b <= row.maxB; b++) {
+			order.add(b);
 		}
 
-		return order;
+		return (row.a & 1) == 0 ? order : order.reversed();
 	}
 
 	/** Normally one block past the row; on the row itself when there is a wall or water behind it. */

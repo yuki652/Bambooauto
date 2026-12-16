@@ -16,16 +16,41 @@ import net.minecraft.world.phys.Vec3;
 /** Drives the real player with the same actions as keyboard and mouse. */
 final class PlayerBody implements Body {
 	private static final double REACH = 4.4;
+	private static final float WALK_PITCH = 25.0F;
+	/** Only walk when facing within this many degrees of the way to go. */
+	private static final double WALK_ANGLE = 8.0;
+	/** Place only when the crosshair is really on the block. */
+	private static final double PLACE_ANGLE = 5.0;
 	private static final int HOTBAR_SIZE = 9;
 	private static final int MAIN_INVENTORY_SIZE = 36;
 
 	private final Minecraft client;
 	private final Region region;
+	private SmoothTurn turn;
+	private long lastTurnNanos = System.nanoTime();
 	private boolean walking;
 
-	PlayerBody(Minecraft client, Region region) {
+	PlayerBody(Minecraft client, Region region, int speed) {
 		this.client = client;
 		this.region = region;
+		setSpeed(speed);
+	}
+
+	void setSpeed(int speed) {
+		turn = new SmoothTurn(speed);
+	}
+
+	/** Called every frame, and every tick in case the window is not being drawn. */
+	void updateTurn() {
+		long now = System.nanoTime();
+		double seconds = (now - lastTurnNanos) / 1.0e9;
+		lastTurnNanos = now;
+		LocalPlayer player = player();
+
+		if (player != null && turn.advance(player.getYRot(), player.getXRot(), seconds)) {
+			// The same call the mouse uses (one unit is 0.15 degrees), so the camera moves just as smoothly.
+			player.turn((turn.yaw() - player.getYRot()) / 0.15, (turn.pitch() - player.getXRot()) / 0.15);
+		}
 	}
 
 	private LocalPlayer player() {
@@ -74,14 +99,20 @@ final class PlayerBody implements Body {
 	}
 
 	@Override
-	public void walkTowards(double x, double z) {
+	public boolean walkTowards(double x, double z) {
 		LocalPlayer player = player();
-		player.setYRot(yawTo(x - x(), z - z()));
-		player.setXRot(15.0F);
+		float yaw = yawTo(x - x(), z - z());
+		turn.aimAt(yaw, WALK_PITCH);
 		player.setSprinting(false);
-		client.options.keyUp.setDown(true);
+		boolean facing = Math.abs(SmoothTurn.wrap(yaw - player.getYRot())) < WALK_ANGLE;
+		// Also look where the body is really heading: it may still be a little off near lava or a cliff.
+		double heading = Math.toRadians(player.getYRot());
+		double distance = Math.hypot(x - x(), z - z());
+		boolean safe = !dangerTowards(x() - Math.sin(heading) * distance, z() + Math.cos(heading) * distance);
+		client.options.keyUp.setDown(facing && safe);
 		client.options.keyJump.setDown(player.isInWater() || player.horizontalCollision && player.onGround());
 		walking = true;
+		return facing;
 	}
 
 	@Override
@@ -95,13 +126,26 @@ final class PlayerBody implements Body {
 
 	@Override
 	public void lookAtTop(Cell cell) {
+		turn.aimAt(yawToTop(cell), pitchToTop(cell));
+	}
+
+	@Override
+	public boolean isLookingAtTop(Cell cell) {
+		return Math.abs(SmoothTurn.wrap(yawToTop(cell) - player().getYRot())) < PLACE_ANGLE
+				&& Math.abs(pitchToTop(cell) - player().getXRot()) < PLACE_ANGLE;
+	}
+
+	private float yawToTop(Cell cell) {
+		double dx = cell.x() + 0.5 - x();
+		double dz = cell.z() + 0.5 - z();
+		// Looking at our own feet: any direction is right, so don't spin round.
+		return Math.hypot(dx, dz) < 0.4 ? player().getYRot() : yawTo(dx, dz);
+	}
+
+	private float pitchToTop(Cell cell) {
 		Vec3 eye = player().getEyePosition();
 		Vec3 target = topOf(cell);
-		double dx = target.x - eye.x;
-		double dy = target.y - eye.y;
-		double dz = target.z - eye.z;
-		player().setYRot(yawTo(dx, dz));
-		player().setXRot((float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz))));
+		return (float) -Math.toDegrees(Math.atan2(target.y - eye.y, Math.hypot(target.x - eye.x, target.z - eye.z)));
 	}
 
 	@Override
