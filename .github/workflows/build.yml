@@ -10,8 +10,16 @@ jobs:
         with:
           java-version: '25'
           distribution: 'microsoft'
+          cache: gradle
       - run: chmod +x ./gradlew
-      - run: ./gradlew build
+      - name: build (retry when the server is busy)
+        run: |
+          for i in 1 2 3 4 5; do
+            ./gradlew build && exit 0
+            echo "Attempt $i failed, waiting..."
+            sleep $((i * 30))
+          done
+          exit 1
       - uses: actions/upload-artifact@v7
         with:
           name: autobamboo
