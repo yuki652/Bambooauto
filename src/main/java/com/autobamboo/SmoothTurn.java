@@ -3,7 +3,7 @@ package com.autobamboo;
 /** Turns the head like a person would: speeds up, then slows down gently at the target. */
 final class SmoothTurn {
 	/** Larger = slower and softer turning. */
-	private static final double SMOOTH_SECONDS = 0.12;
+	private static final double SMOOTH_SECONDS = 0.5;
 	private static final double MAX_STEP_SECONDS = 0.1;
 
 	private double targetYaw;
