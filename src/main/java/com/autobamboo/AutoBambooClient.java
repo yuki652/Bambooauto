@@ -1,9 +1,13 @@
 package com.autobamboo;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -18,11 +22,14 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallba
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelExtractionEvents;
+import net.fabricmc.loader.api.FabricLoader;
 
 public final class AutoBambooClient implements ClientModInitializer {
 	private static final double MARK_DISTANCE = 20.0;
 	private static final int MAX_AREA = 20_000;
 	private static final int MAX_HEIGHT = 16;
+	private static final int DEFAULT_SPEED = 5;
 	private static final int REFRESH_TICKS = 5;
 
 	private final BlockPos[] marks = new BlockPos[2];
@@ -31,12 +38,21 @@ public final class AutoBambooClient implements ClientModInitializer {
 	private Region region;
 	private PlayerBody body;
 	private Planter planter;
+	/** The planter is kept while stopped, so /plant start can carry on from the same place. */
+	private boolean running;
+	private int speed = DEFAULT_SPEED;
 	private int refreshTimer;
 
 	@Override
 	public void onInitializeClient() {
+		speed = loadSpeed();
 		HighlightRenderer.register();
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) -> registerCommands(dispatcher));
+		LevelExtractionEvents.END_EXTRACTION.register(context -> {
+			if (running) {
+				body.updateTurn(); // once per frame, so the view turns smoothly
+			}
+		});
 		ClientTickEvents.START_LEVEL_TICK.register(this::tick);
 		ClientTickEvents.END_CLIENT_TICK.register(minecraft -> {
 			// Left the world, or changed dimension: the marks no longer mean anything.
@@ -59,12 +75,15 @@ public final class AutoBambooClient implements ClientModInitializer {
 		dispatcher.register(ClientCommands.literal("plant")
 				.then(ClientCommands.literal("start").executes(context -> start(context.getSource())))
 				.then(ClientCommands.literal("stop").executes(context -> {
-					boolean wasRunning = planter != null;
-					stop();
+					boolean wasRunning = running;
+					pause();
 					context.getSource().sendFeedback(Component.literal(wasRunning
-							? "[ไผ่] หยุดแล้ว พิมพ์ /plant start เพื่อทำต่อ" : "[ไผ่] ไม่ได้กำลังปลูกอยู่"));
+							? "[ไผ่] หยุดแล้ว พิมพ์ /plant start เพื่อปลูกต่อจากจุดเดิม" : "[ไผ่] ไม่ได้กำลังปลูกอยู่"));
 					return 1;
-				})));
+				}))
+				.then(ClientCommands.literal("speed")
+						.then(ClientCommands.argument("1-10", IntegerArgumentType.integer(1, 10)).executes(context ->
+								changeSpeed(context.getSource(), IntegerArgumentType.getInteger(context, "1-10"))))));
 	}
 
 	private int mark(FabricClientCommandSource source, int index) {
@@ -121,15 +140,55 @@ public final class AutoBambooClient implements ClientModInitializer {
 			return 0;
 		}
 
-		stop();
+		if (running) {
+			source.sendFeedback(Component.literal("[ไผ่] กำลังปลูกอยู่แล้ว"));
+			return 1;
+		}
+
+		if (planter != null) {
+			planter.resume();
+			running = true;
+			source.sendFeedback(Component.literal("[ไผ่] ปลูกต่อจากจุดเดิม (เริ่มใหม่ทั้งหมด: /mark ใหม่)"));
+			return 1;
+		}
 
 		// Walk along the axis the player is facing; the planter picks the nearest corner itself.
 		double yaw = Math.toRadians(source.getPlayer().getYRot());
 		boolean alongX = Math.abs(Math.sin(yaw)) > Math.abs(Math.cos(yaw));
-		body = new PlayerBody(source.getClient(), region);
+		body = new PlayerBody(source.getClient(), region, speed);
 		planter = new Planter(region, body, alongX);
+		running = true;
 		source.sendFeedback(Component.literal("[ไผ่] เริ่มปลูก (หยุดด้วย /plant stop)"));
 		return 1;
+	}
+
+	private int changeSpeed(FabricClientCommandSource source, int newSpeed) {
+		speed = newSpeed;
+
+		if (body != null) {
+			body.setSpeed(speed);
+		}
+
+		try {
+			Files.writeString(speedFile(), Integer.toString(speed));
+		} catch (IOException e) {
+			source.sendError(Component.literal("[ไผ่] บันทึกค่าไม่ได้ ใช้ได้แค่รอบนี้"));
+		}
+
+		source.sendFeedback(Component.literal("[ไผ่] ความเร็วหันกล้อง: " + speed + " (1 = ช้านุ่ม, 10 = เร็ว)"));
+		return 1;
+	}
+
+	private static int loadSpeed() {
+		try {
+			return Math.clamp(Integer.parseInt(Files.readString(speedFile()).trim()), 1, 10);
+		} catch (IOException | NumberFormatException e) {
+			return DEFAULT_SPEED; // no setting saved yet
+		}
+	}
+
+	private static Path speedFile() {
+		return FabricLoader.getInstance().getConfigDir().resolve("autobamboo-speed.txt");
 	}
 
 	private void tick(ClientLevel level) {
@@ -139,12 +198,13 @@ public final class AutoBambooClient implements ClientModInitializer {
 			return;
 		}
 
-		if (planter != null) {
+		if (running) {
 			if (!player.isAlive()) {
-				stop();
+				pause();
 			} else if (player.containerMenu != player.inventoryMenu) {
 				body.stopWalking(); // a chest or similar is open: wait
 			} else {
+				body.updateTurn();
 				planter.tick();
 				reportIfFinished(player);
 			}
@@ -153,7 +213,7 @@ public final class AutoBambooClient implements ClientModInitializer {
 		if (--refreshTimer <= 0) {
 			int left = refreshHighlight();
 
-			if (planter != null) {
+			if (running) {
 				player.sendOverlayMessage(Component.literal("ปลูกไผ่: เหลือ " + left + " บล็อก"));
 			}
 		}
@@ -166,7 +226,12 @@ public final class AutoBambooClient implements ClientModInitializer {
 			return;
 		}
 
-		stop();
+		if (state == Planter.State.DONE) {
+			stop();
+		} else {
+			pause();
+		}
+
 		int left = refreshHighlight();
 		player.sendSystemMessage(Component.literal(switch (state) {
 			case OUT_OF_BAMBOO -> "[ไผ่] ไผ่หมด เหลืออีก " + left + " บล็อก เติมไผ่แล้วพิมพ์ /plant start เพื่อทำต่อ";
@@ -210,11 +275,17 @@ public final class AutoBambooClient implements ClientModInitializer {
 		return cells;
 	}
 
-	private void stop() {
+	private void pause() {
 		if (body != null) {
 			body.stopWalking();
 		}
 
+		running = false;
+	}
+
+	/** Stops and forgets the position. */
+	private void stop() {
+		pause();
 		body = null;
 		planter = null;
 	}
