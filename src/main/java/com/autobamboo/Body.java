@@ -20,12 +20,19 @@ public interface Body {
 	/** Is there lava or a long fall right in front of the player in this direction? */
 	boolean dangerTowards(double x, double z);
 
-	/** Face the point and hold "forward" (jumping up steps when needed). */
-	void walkTowards(double x, double z);
+	/**
+	 * Turn towards the point and, once facing it, hold "forward" (jumping up steps when needed).
+	 * Returns false while still turning.
+	 */
+	boolean walkTowards(double x, double z);
 
 	void stopWalking();
 
+	/** Start (or keep) turning smoothly towards the top of this block. */
 	void lookAtTop(Cell cell);
+
+	/** Has the head finished turning towards the top of this block? */
+	boolean isLookingAtTop(Cell cell);
 
 	boolean canReach(Cell cell);
 
